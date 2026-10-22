@@ -1,34 +1,38 @@
 import asyncio
-import json
+import threading
 import time
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
-from astrbot.api.star import Star 
+from astrbot.api.star import Star
 
 from ..domain import InternalCFG, TypstPluginConfig
-from ..utils import calculate_hash, verify_image_header
-from . import execute_render_task, RenderTask
+from .cache import RenderCache, RenderFingerprint
+from .process import finish_cleanup, run_render_process
+from .worker import RenderTask
 
 
-class AsyncNullContext:  # 异步空上下文
-    async def __aenter__(self):
-        return None
-
-    async def __aexit__(self, exc_type, exc_value, traceback):
-        return None
-
-
+@dataclass
 class RenderResult:
-    """渲染结果封装"""
+    """每次请求独立持有发送文件，不受缓存淘汰或其他请求清理影响。"""
 
-    def __init__(self, images: list[str], temp_files: list[Path]):
-        self.images = images
-        self.temp_files = temp_files
+    images: list[str]
+    temp_files: list[Path]
+
+
+type RenderOutcome = tuple[RenderResult | None, str]
+
+
+@dataclass
+class RenderFlight:
+    task: asyncio.Task[list[str]]
+    stem: str
+    files: list[Path]
+    waiters: int = 0
 
 
 class TypstRenderer:
@@ -40,264 +44,263 @@ class TypstRenderer:
         font_dirs: list[Path],
         config: TypstPluginConfig,
     ):
-        self.star = star 
+        self.star = star
         self.data_dir = data_dir
         self.template_path = template_path
         self.font_dirs = font_dirs
         self.cfg = config
-        self._compile_semaphore = asyncio.Semaphore(self.cfg.rendering.max_concurrent_tasks)
-        self._cache_locks = {k: asyncio.Lock() for k in InternalCFG.CACHE_FILES.keys()}
-
-        # 静态资源锁
-        self._cache_locks = {k: asyncio.Lock() for k in InternalCFG.CACHE_FILES.keys()}
+        self._compile_semaphore = asyncio.Semaphore(
+            max(1, self.cfg.rendering.max_concurrent_tasks)
+        )
+        self._closed = False
+        self._render_tasks: set[asyncio.Task[RenderOutcome]] = set()
+        self._analysis_tasks: set[asyncio.Task[int]] = set()
+        self._flights: dict[str, RenderFlight] = {}
+        self._cache = RenderCache(
+            data_dir,
+            config.rendering.search_cache_ttl,
+            config.rendering.search_cache_max_entries,
+        )
+        self._fingerprint = RenderFingerprint(template_path, font_dirs)
 
     def _get_config_snapshot(self) -> dict[str, Any]:
-        """渲染配置的快照字典"""
-        snapshot = {}
-        for key in InternalCFG.CACHE_SENSITIVE_CONFIGS:
-            # rendering 子配置
-            if hasattr(self.cfg.rendering, key):
-                val = getattr(self.cfg.rendering, key)
-                snapshot[key] = val
-            # 顶层 ignored_plugins
-            elif hasattr(self.cfg, key):
-                val = getattr(self.cfg, key)
-                # set → list 并排序
-                if isinstance(val, set):
-                    snapshot[key] = sorted(list(val))
-                else:
-                    snapshot[key] = val
-
-        # 提取“生效中”的外观配置
-        if hasattr(self.cfg, "appearance"):
-            snapshot["effective_fonts"] = self.cfg.appearance.get_active_font_order()
-            snapshot["effective_colors"] = self.cfg.appearance.get_active_colors()
-
-        return snapshot
+        # 布局、颜色、字体顺序和黑名单已体现在分析生成的 JSON 中。
+        return {
+            "ppi": self.cfg.rendering.ppi,
+            "webp_limit": self.cfg.rendering.webp_limit,
+            "split_height": self.cfg.rendering.split_height,
+        }
 
     async def render(
         self,
         data_provider: Callable[[Path], int],
         mode: str,
         query: str | None = None,
-    ) -> tuple[RenderResult | None, str]:
-        """核心渲染流程"""
-        # 1. 确定路径策略
-        paths = self._resolve_paths(mode, query)
-        json_path, img_path, kv_key = paths["json"], paths["img"], paths["kv_key"]
-        is_temp, req_id = paths["is_temp"], paths["req_id"]
-
-        # 2. 获取锁 (仅静态模式需要)
-        lock = self._cache_locks.get(mode) if not is_temp else None
-
+    ) -> RenderOutcome:
+        if self._closed:
+            return None, "渲染器已关闭"
+        # 只跟踪渲染操作，卸载时不等待 AstrBot 外层消息处理任务。
+        request = asyncio.create_task(self._render_request(data_provider, mode, query))
+        self._render_tasks.add(request)
         try:
-            async with lock or AsyncNullContext():
-                # --- 1. 数据生成 ---
-                try:
-                    count = await asyncio.wait_for(
-                        asyncio.to_thread(data_provider, json_path),
-                        timeout=self.cfg.rendering.timeout_analysis,
-                    )
-                except asyncio.TimeoutError:
-                    if is_temp and json_path.exists():
-                        json_path.unlink(missing_ok=True)
-                    return None, "数据分析超时，请检查插件列表是否过长"
+            return await request
+        finally:
+            self._render_tasks.discard(request)
 
-                if count == 0:
-                    if is_temp and json_path.exists():
-                        json_path.unlink(missing_ok=True)
-                    return None, "empty"
-
-                # --- 2. 缓存校验 (仅静态) ---
-                need_compile = True
-                if not is_temp and json_path.exists():
-                    # hash + config 双校验
-                    need_compile = await self._check_cache(
-                        json_path, kv_key, img_path
-                    )
-
-                if not need_compile:
-                    cached_webps = self._find_cached_webps(img_path.stem)
-                    if cached_webps:
-                        return RenderResult(cached_webps, []), ""
-                    else:
-                        need_compile = True
-
-                # --- 3. Typst 编译 ---
-                if need_compile:
-                    if not is_temp:
-                        self._purge_old_cache(img_path.stem)
-
-                    json_str = await asyncio.to_thread(
-                        json_path.read_text, encoding="utf-8"
-                    )
-
-                    font_paths_str = [str(p) for p in self.font_dirs]
-
-                    # 构造 DTO
-                    task = RenderTask(
-                        template_path=str(self.template_path),
-                        font_paths=font_paths_str,
-                        json_str=json_str,
-                        output_png_path=str(img_path),
-                        output_dir=str(self.data_dir),
-                        timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
-                        query=query,
-                        is_temp=is_temp,
-                        req_id=req_id,
-                        webp_limit=self.cfg.rendering.webp_limit,
-                        split_height=self.cfg.rendering.split_height,
-                        ppi=self.cfg.rendering.ppi,
-                    )
-
-                    # 调度执行
-                    with ProcessPoolExecutor(max_workers=1) as temp_pool:
-                        final_images = await asyncio.get_running_loop().run_in_executor(
-                            temp_pool, execute_render_task, task
-                        )
-
-                    # 错误检查
-                    if final_images and final_images[0].startswith("ERROR:"):
-                        raise RuntimeError(final_images[0])
-
-                    if not final_images:
-                        return None, "渲染未生成图片文件"
-
-                    # --- 4. 缓存写入 ---
-                    if not is_temp and kv_key:
-                        new_content_hash = calculate_hash(json_str)
-                        current_config_snapshot = self._get_config_snapshot()
-
-                        meta_data = {
-                            "content_hash": new_content_hash,
-                            "config": current_config_snapshot,
-                        }
-
-                        await self.star.put_kv_data(kv_key, meta_data)
-
-                    # --- 5. 清理 ---
-                    files_to_clean = []
-                    if is_temp:
-                        files_to_clean.extend([json_path, img_path])
-                        files_to_clean.extend([Path(p) for p in final_images])
-
-                    return RenderResult(final_images, files_to_clean), ""
-
-        except Exception as e:
-            logger.error(f"[HelpTypst] Render Error: {e}", exc_info=True)
-
-            # 清理临时文件
-            if is_temp:
-                try:
-                    if json_path.exists():
-                        json_path.unlink()
-                    if img_path.exists():
-                        img_path.unlink()
-                except Exception:
-                    pass
-
-            # 清理 KV 缓存
-            if not is_temp and kv_key:
-                try:
-                    await self.star.delete_kv_data(kv_key)
-                    logger.debug(f"[HelpTypst] 渲染异常，已清除缓存 Key: {kv_key}")
-                except Exception as del_err:
-                    # 这里吞掉删除异常，避免掩盖主异常 e
-                    logger.warning(f"[HelpTypst] 清除缓存失败: {del_err}")
-
-            return None, f"渲染过程出错: {str(e)}"
-
-        return None, "未知错误"
-
-    def _purge_old_cache(self, stem: str):
-        """清理旧 WebP 缓存"""
+    async def _file_io[T](self, operation: Callable[[], T]) -> T:
+        """线程中的文件操作完成后才能清理其文件或释放共享结果。"""
+        task = asyncio.create_task(asyncio.to_thread(operation))
         try:
-            # 未切片的单图
-            single_path = self.data_dir / f"{stem}.webp"
-            if single_path.exists():
-                single_path.unlink()
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await finish_cleanup(asyncio.gather(task, return_exceptions=True))
+            raise
 
-            # glob 匹配所有切片 (_part1.webp, _part2.webp ...)
-            for p in self.data_dir.glob(f"{stem}_part*.webp"):
-                p.unlink(missing_ok=True)
+    async def _render_request(
+        self,
+        data_provider: Callable[[Path], int],
+        mode: str,
+        query: str | None,
+    ) -> RenderOutcome:
+        json_path = self.data_dir / f"temp_data_{uuid.uuid4().hex}.json"
+        delivery_files: list[Path] = []
+        try:
+            try:
+                count = await self._generate_data(data_provider, json_path)
+            except TimeoutError:
+                return None, "数据分析超时，请检查插件列表是否过长"
+            if count == 0:
+                return None, "empty"
 
-        except Exception as e:
-            logger.warning(f"[HelpTypst] 清理旧缓存残留失败 {stem}: {e}")
-    
-    def _resolve_paths(self, mode: str, query: str | None) -> dict[str, Any]:
-        """计算文件路径"""
-        if query:
-            uid = str(uuid.uuid4())
-            return {
-                "json": self.data_dir / f"temp_{uid}.json",
-                "img": self.data_dir / f"temp_{uid}.png",
-                "kv_key": None,
-                "is_temp": True,
-                "req_id": uid,
-            }
+            content = await self._file_io(lambda: json_path.read_text(encoding="utf-8"))
+            config = self._get_config_snapshot()
+            key = await self._file_io(
+                lambda: self._fingerprint.build(content, mode, query, config)
+            )
+            flight = self._flights.get(key)
+            if flight is None:
+                stem = f"temp_render_{uuid.uuid4().hex}"
+                files: list[Path] = []
+                task = asyncio.create_task(
+                    self._build_images(key, mode, query, content, config, stem, files)
+                )
+                flight = RenderFlight(task, stem, files)
+                self._flights[key] = flight
+            flight.waiters += 1
+            try:
+                # 单个请求取消不会连带取消仍有等待者的共享编译。
+                sources = await asyncio.shield(flight.task)
+                images = await self._file_io(
+                    lambda: self._cache.deliver(
+                        [Path(path) for path in sources], delivery_files
+                    )
+                )
+                return RenderResult(images, delivery_files), ""
+            finally:
+                await finish_cleanup(self._release_flight(key, flight))
+        except asyncio.CancelledError:
+            await finish_cleanup(self._discard_files(delivery_files))
+            raise
+        except TimeoutError:
+            await finish_cleanup(self._discard_files(delivery_files))
+            return None, "Typst 编译超时，渲染任务已终止，请降低 PPI 或增加编译超时时间"
+        except Exception as exc:
+            logger.error(f"[HelpTypst] Render Error: {exc}", exc_info=True)
+            await finish_cleanup(self._discard_files(delivery_files))
+            return None, f"渲染过程出错: {exc}"
+        finally:
+            try:
+                json_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(f"[HelpTypst] 清理分析文件失败 {json_path}: {exc}")
+
+    async def _build_images(
+        self,
+        key: str,
+        mode: str,
+        query: str | None,
+        content: str,
+        config: dict[str, Any],
+        stem: str,
+        files: list[Path],
+    ) -> list[str]:
+        cacheable = not query or self._cache.search_enabled
+        if cacheable:
+            try:
+                images = await self._file_io(lambda: self._cache.get(key, files))
+                if images:
+                    logger.debug(f"[HelpTypst] 渲染缓存命中: {mode}")
+                    return images
+            except OSError as exc:
+                logger.warning(f"[HelpTypst] 读取渲染缓存失败，重新渲染: {exc}")
+
+        task = RenderTask(
+            template_path=str(self.template_path),
+            font_paths=[str(path) for path in self.font_dirs],
+            json_str=content,
+            output_png_path=str(self.data_dir / f"{stem}.png"),
+            output_dir=str(self.data_dir),
+            timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+            query=query,
+            webp_limit=config["webp_limit"],
+            split_height=config["split_height"],
+            ppi=config["ppi"],
+        )
+        async with self._compile_semaphore:
+            if self._closed:
+                raise asyncio.CancelledError
+            images = await run_render_process(task, self.cfg.rendering.timeout_compile)
+        if images and images[0].startswith("ERROR:"):
+            raise RuntimeError(images[0])
+        if not images:
+            raise RuntimeError("渲染未生成图片文件")
+        sources = [Path(path) for path in images]
+        if cacheable:
+            try:
+                await self._file_io(
+                    lambda: self._cache.store(key, mode, bool(query), sources)
+                )
+            except OSError as exc:
+                # 缓存写失败不应阻止已经成功的渲染发送。
+                logger.warning(f"[HelpTypst] 写入渲染缓存失败: {exc}")
+                await self._file_io(lambda: self._cache.validate(sources))
+            else:
+                if not query:
+                    await self._cleanup_legacy_cache(mode)
         else:
-            return {
-                "json": self.data_dir / f"{InternalCFG.CACHE_FILES.get(mode, 'cache_unknown')}.json",
-                "img": self.data_dir / f"{InternalCFG.CACHE_FILES.get(mode, 'cache_unknown')}.png",
-                "kv_key": f"typst_cache_{mode}",
-                "is_temp": False,
-                "req_id": "static",
-            }
+            await self._file_io(lambda: self._cache.validate(sources))
+        return images
 
-    def _find_cached_webps(self, stem: str) -> list[str]:
-        p1 = self.data_dir / f"{stem}.webp"
-        if p1.exists():
-            return [str(p1)]
-
-        parts = sorted(self.data_dir.glob(f"{stem}_part*.webp"), key=lambda x: x.name)
-        return [str(p) for p in parts] if parts else []
-
-    async def _check_cache(
-        self, json_path: Path, kv_key: str, img_path: Path
-    ) -> bool:
-        """检查是否需要重新编译(AstrBot的简单KV存储)"""
+    async def _cleanup_legacy_cache(self, mode: str) -> None:
+        """新缓存发布后，移除该模式的旧 PNG、JSON、WebP 与 KV 元数据。"""
+        stem = InternalCFG.CACHE_FILES.get(mode)
+        if stem:
+            paths = [
+                self.data_dir / f"{stem}{suffix}"
+                for suffix in (".json", ".png", ".webp")
+            ]
+            paths.extend(self.data_dir.glob(f"{stem}_part*.webp"))
+            await self._discard_files(paths)
         try:
-            # 1. 计算当前 Hash
-            json_content = await asyncio.to_thread(
-                json_path.read_text, encoding="utf-8"
+            await self.star.delete_kv_data(f"typst_cache_{mode}")
+        except Exception as exc:
+            logger.warning(f"[HelpTypst] 清理旧缓存元数据失败: {exc}")
+
+    async def _release_flight(self, key: str, flight: RenderFlight) -> None:
+        flight.waiters -= 1
+        if flight.waiters:
+            return
+        self._flights.pop(key, None)
+        if not flight.task.done():
+            flight.task.cancel()
+        await finish_cleanup(asyncio.gather(flight.task, return_exceptions=True))
+        paths = [*flight.files, *self.data_dir.glob(f"{flight.stem}*")]
+        await self._discard_files(paths)
+
+    async def _discard_files(self, paths: list[Path]) -> None:
+        def discard() -> None:
+            for path in paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(f"[HelpTypst] 清理渲染文件失败 {path}: {exc}")
+
+        await self._file_io(discard)
+
+    async def _generate_data(
+        self, data_provider: Callable[[Path], int], json_path: Path
+    ) -> int:
+        # 线程不能强制终止，先写独立文件，成功后才发布到目标路径。
+        staged_path = self.data_dir / f"temp_analysis_{uuid.uuid4().hex}.json"
+        abandoned = threading.Event()
+
+        def generate() -> int:
+            try:
+                return data_provider(staged_path)
+            finally:
+                if abandoned.is_set():
+                    try:
+                        staged_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning(f"[HelpTypst] 清理分析临时文件失败: {exc}")
+
+        analysis = asyncio.create_task(asyncio.to_thread(generate))
+        self._analysis_tasks.add(analysis)
+        analysis.add_done_callback(self._analysis_tasks.discard)
+        try:
+            async with asyncio.timeout(self.cfg.rendering.timeout_analysis):
+                count = await asyncio.shield(analysis)
+            if count:
+                staged_path.replace(json_path)
+            return count
+        except BaseException:
+            abandoned.set()
+            analysis.add_done_callback(
+                lambda done: self._discard_analysis_result(done, staged_path)
             )
-            current_content_hash = calculate_hash(json_content)
+            raise
+        finally:
+            if analysis.done():
+                staged_path.unlink(missing_ok=True)
 
-            # 2. 读 KV 缓存
-            if not kv_key:
-                return True
+    @staticmethod
+    def _discard_analysis_result(task: asyncio.Task[int], path: Path) -> None:
+        if not task.cancelled():
+            task.exception()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(f"[HelpTypst] 清理分析临时文件失败 {path}: {exc}")
 
-            cached_meta = await self.star.get_kv_data(kv_key, default=None)
-
-            if not cached_meta:
-                return True # 无缓存记录
-
-            # 3. 解析缓存
-            cached_content_hash = cached_meta.get("content_hash")
-            cached_config = cached_meta.get("config", {})
-
-            # 4. 当前配置快照
-            current_config = self._get_config_snapshot()
-
-            # 5. 图片完整性校验
-            is_img_valid = False
-            if img_path.exists():
-                is_img_valid = await asyncio.to_thread(verify_image_header, img_path)
-
-            # 6. 比对：内容一致 AND 配置一致 AND 图片有效
-            if (
-                cached_content_hash == current_content_hash
-                and cached_config == current_config
-                and is_img_valid
-            ):
-                logger.debug("[HelpTypst] 缓存命中 (Content + Config)。")
-                return False  # 不需要编译
-
-            logger.debug(
-                f"[HelpTypst] 缓存失效。ConfigMatch={cached_config == current_config}"
-            )
-            return True
-
-        except Exception as e:
-            logger.warning(f"[HelpTypst] 缓存校验异常，强制重绘: {e}")
-            return True
+    async def close(self) -> None:
+        """卸载时取消请求；最后一个等待者负责终止并回收共享编译。"""
+        self._closed = True
+        requests = list(self._render_tasks)
+        for task in requests:
+            task.cancel()
+        if requests:
+            await finish_cleanup(asyncio.gather(*requests, return_exceptions=True))
+        try:
+            await self._file_io(self._cache.cleanup)
+        except OSError as exc:
+            logger.warning(f"[HelpTypst] 清理渲染缓存失败: {exc}")

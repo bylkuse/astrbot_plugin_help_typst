@@ -3,7 +3,6 @@ from pathlib import Path
 from typing import Any
 
 import typst
-
 from astrbot.api import logger
 
 
@@ -24,9 +23,8 @@ class FontManager:
             return
 
         try:
-            font_db = typst.Fonts(font_paths=search_paths) # 0.14.7 引入的字体查询接口
-            families = list(font_db.families())
-            self.available_families.update(families)
+            font_db = typst.Fonts(font_paths=search_paths)  # 0.14.7 引入的字体查询接口
+            self.available_families.update(font_db.families())
             count = len(self.available_families)
             logger.info(f"[HelpTypst] Typst 扫描完成，识别到 {count} 个字体家族")
             logger.debug(f"可用字体: {self.available_families}")
@@ -39,14 +37,14 @@ class FontManager:
         if not schema_path.exists():
             return
         try:
-            with open(schema_path, "r", encoding="utf-8") as f:
+            with open(schema_path, encoding="utf-8") as f:
                 schema = json.load(f)
 
             try:
                 target = schema["appearance"]["items"]["presets"]["templates"][
                     "standard_theme"
                 ]["items"]["font_order"]
-                target["options"] = sorted(list(self.available_families))
+                target["options"] = sorted(self.available_families)
 
                 with open(schema_path, "w", encoding="utf-8") as f:
                     json.dump(schema, f, indent=2, ensure_ascii=False)

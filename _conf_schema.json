@@ -49,7 +49,7 @@
           "step": 1
         },
         "default": 30.0,
-        "hint": "调用 Typst 编译图片的超时时间，根据其他项目调整"
+        "hint": "获得并发名额后计时，包含进程启动、Typst 编译和图片转换；超时后终止并回收渲染进程"
       },
 	  "max_concurrent_tasks": {
         "description": "最大并发编译数",
@@ -60,7 +60,19 @@
           "step": 1
         },
         "default": 2,
-        "hint": "同时进行的 Typst 编译任务数量限制，根据 CPU 调整"
+        "hint": "所有菜单与搜索请求共用的渲染进程上限，超出的请求排队等待"
+      },
+      "search_cache_ttl": {
+        "description": "搜索图片缓存时长 (秒)",
+        "type": "float",
+        "default": 300.0,
+        "hint": "从生成成功开始计时；仅复用输入、模板、字体和渲染配置均未变化的搜索结果，0 表示禁用"
+      },
+      "search_cache_max_entries": {
+        "description": "搜索图片缓存数量上限",
+        "type": "int",
+        "default": 64,
+        "hint": "超出后淘汰最久未使用的搜索结果，0 表示禁用；过期结果在后续请求或卸载时清理"
       },
 	  "ppi": {
         "description": "图片清晰度 (PPI)",

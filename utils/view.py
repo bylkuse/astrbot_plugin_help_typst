@@ -7,7 +7,7 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 
-from ..domain import PluginMetadata, RenderNode, InternalCFG, TypstPluginConfig
+from ..domain import InternalCFG, PluginMetadata, RenderNode, TypstPluginConfig
 
 
 class HelpHint:
@@ -29,9 +29,7 @@ class HelpHint:
 class MsgRecall:
     """负责发送提示消息, 并在完成后撤回"""
 
-    async def send_wait(
-        self, event: AstrMessageEvent, text: str
-    ) -> int | str | None:
+    async def send_wait(self, event: AstrMessageEvent, text: str) -> int | str | None:
         """发送提示并返回消息ID"""
         bot = getattr(event, "bot", None)
         payload = event.plain_result(text)
@@ -176,19 +174,11 @@ class TypstLayout:
         complex_plugins = []
         single_node_plugins = []
 
-        # 辅助函数：获取节点列表
-        def get_nodes(p: PluginMetadata) -> list[RenderNode]:
-            if hasattr(p, "nodes") and p.nodes:
-                return p.nodes
-            if hasattr(p, "command_nodes") and p.command_nodes:
-                return p.command_nodes
-            return []
-
         extract_singles = mode == "command"
 
         # 1. 预分类
         for p in plugins:
-            nodes = get_nodes(p)
+            nodes = p.nodes
 
             # A: 工具调用 -> Singles
             is_tool = len(nodes) > 0 and (
@@ -218,7 +208,7 @@ class TypstLayout:
         # 2. 瀑布流平衡算法
         # 计算高度权重 (+80 是对卡片头部和Padding的估算)
         plugins_with_height = [
-            (p, self._estimate_height(get_nodes(p)) + 80) for p in complex_plugins
+            (p, self._estimate_height(p.nodes) + 80) for p in complex_plugins
         ]
         # 降序排列 (贪心算法基础)
         sorted_plugins = sorted(plugins_with_height, key=lambda x: x[1], reverse=True)

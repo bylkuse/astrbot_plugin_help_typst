@@ -1,28 +1,18 @@
-import ctypes
-import gc
-import platform
+import json
 import re
+import sys
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
 import typst
 
-from ..domain import DefaultCFG
-from ..utils import process_image_to_webp
-
-
-def force_memory_release():
-    # Python 层
-    gc.collect()
-
-    # glibc 层
-    if platform.system() == "Linux":
-        try:
-            libc = ctypes.CDLL("libc.so.6")
-            libc.malloc_trim(0)
-        except Exception:
-            pass
+if __package__:
+    from ..utils.image import process_image_to_webp
+else:
+    # 按文件启动，避免子进程导入 AstrBot 的插件注册与分析模块。
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
+    from image import process_image_to_webp
 
 
 @dataclass
@@ -34,11 +24,9 @@ class RenderTask:
     output_dir: str
     timestamp: str
     query: str | None
-    is_temp: bool
-    req_id: str
-    webp_limit: int = DefaultCFG.LIMIT_WEBP
-    split_height: int = DefaultCFG.LIMIT_SIDE
-    ppi: float = DefaultCFG.LIMIT_PPI
+    webp_limit: int
+    split_height: int
+    ppi: float
 
 
 def execute_render_task(task: RenderTask) -> list[str]:
@@ -65,12 +53,10 @@ def execute_render_task(task: RenderTask) -> list[str]:
         # 3. 调用图片处理
         # 计算文件名 stem
         src_path = Path(task.output_png_path)
-        final_stem = f"temp_{task.req_id}" if task.is_temp else src_path.stem
-
         return process_image_to_webp(
             source_path=task.output_png_path,
             output_dir=task.output_dir,
-            stem_name=final_stem,
+            stem_name=src_path.stem,
             webp_limit=task.webp_limit,
             split_height=task.split_height,
         )
@@ -78,6 +64,7 @@ def execute_render_task(task: RenderTask) -> list[str]:
     except Exception:
         return [f"ERROR: {traceback.format_exc()}"]
 
-    finally:
-        # 4. 强制内存回收
-        force_memory_release()
+
+if __name__ == "__main__":
+    render_task = RenderTask(**json.loads(sys.stdin.buffer.read()))
+    json.dump(execute_render_task(render_task), sys.stdout, ensure_ascii=True)

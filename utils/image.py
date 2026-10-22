@@ -4,16 +4,6 @@ from pathlib import Path
 from PIL import Image
 
 
-def verify_image_header(path: Path) -> bool:
-    """简单的图片完整性校验"""
-    try:
-        with Image.open(path) as img:
-            img.verify()
-        return True
-    except Exception:
-        return False
-
-
 def process_image_to_webp(
     source_path: str,
     output_dir: str,
@@ -52,6 +42,6 @@ def process_image_to_webp(
 
     except Exception as e:
         # 抛出异常让上层捕获
-        raise RuntimeError(f"图片处理失败: {e}")
+        raise RuntimeError(f"图片处理失败: {e}") from e
 
     return images

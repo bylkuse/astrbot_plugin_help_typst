@@ -3,26 +3,26 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.star import Context
-from astrbot.core.star.star_handler import (
-    star_handlers_registry,
-    StarHandlerMetadata,
-    EventType,
-)
+from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
-from astrbot.core.star.filter.permission import PermissionTypeFilter
-from astrbot.core.star.filter.regex import RegexFilter
-from astrbot.core.star.filter.platform_adapter_type import (
-    PlatformAdapterTypeFilter,
-    PlatformAdapterType,
-)
 from astrbot.core.star.filter.event_message_type import (
-    EventMessageTypeFilter,
     EventMessageType,
+    EventMessageTypeFilter,
 )
-from astrbot.core.agent.mcp_client import MCPTool
+from astrbot.core.star.filter.permission import PermissionTypeFilter
+from astrbot.core.star.filter.platform_adapter_type import (
+    PlatformAdapterType,
+    PlatformAdapterTypeFilter,
+)
+from astrbot.core.star.filter.regex import RegexFilter
+from astrbot.core.star.star_handler import (
+    EventType,
+    StarHandlerMetadata,
+    star_handlers_registry,
+)
 
-from ..domain import PluginMetadata, RenderNode, InternalCFG, TypstPluginConfig
+from ..domain import InternalCFG, PluginMetadata, RenderNode, TypstPluginConfig
 
 
 class BaseAnalyzer:
@@ -74,9 +74,7 @@ class BaseAnalyzer:
             logger.error(f"[HelpTypst] 分析失败: {e}", exc_info=True)
             return []
 
-    def _is_match(
-        self, name: str, display: str | None, desc: str, query: str
-    ) -> bool:
+    def _is_match(self, name: str, display: str | None, desc: str, query: str) -> bool:
         """基础匹配检查"""
         if query in name.lower():
             return True
@@ -151,8 +149,8 @@ class BaseAnalyzer:
         if not display:
             display = None
 
-        version = str(getattr(star_meta, "version", "")) or ""
-        desc = str(getattr(star_meta, "desc", "")) or ""
+        version = str(getattr(star_meta, "version", "") or "")
+        desc = str(getattr(star_meta, "desc", "") or "")
 
         return {
             "name": safe_name,
@@ -198,12 +196,15 @@ class CommandAnalyzer(BaseAnalyzer):
             # --- Handler 关联 ---
             handlers = handlers_map.get(raw_module, [])
 
-            # Fallback: 模糊匹配
+            # 按模块段关联父模块或子模块，避免 foo 误匹配 foobar。
             if not handlers:
-                for k, v in handlers_map.items():
-                    if k.startswith(raw_module) or raw_module.startswith(k):
-                        handlers = v
-                        break
+                handlers = [
+                    handler
+                    for module, module_handlers in handlers_map.items()
+                    if module.startswith(raw_module + ".")
+                    or raw_module.startswith(module + ".")
+                    for handler in module_handlers
+                ]
 
             if not handlers:
                 # 防御性跳过 + 提供调试
@@ -420,7 +421,7 @@ class EventAnalyzer(BaseAnalyzer):
                 tag = "tool"
 
                 # >>> 来源: MCP <<<
-                if MCPTool and isinstance(tool, MCPTool):
+                if isinstance(tool, MCPTool):
                     source_name = f"MCP/{tool.mcp_server_name}"
                     source_display = f"🔌 {tool.mcp_server_name}"
                     tag = "mcp"
