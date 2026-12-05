@@ -5,7 +5,7 @@
 [![AstrBot](https://img.shields.io/badge/AstrBot-Plugin-purple?style=flat-square)](https://github.com/Soulter/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.12+-blue?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-green?style=flat-square)](./LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.1.2-orange?style=flat-square)]()
+[![Version](https://img.shields.io/badge/Version-0.1.3-orange?style=flat-square)]()
 
 ** 以优雅的方式组织你的插件菜单 **
 <br>
@@ -95,6 +95,8 @@ Zhalslar(饰乐)  https://github.com/Zhalslar
 ## ❓ 常见问题
 
 ### Typst 字体优先级
+插件内置更纱黑体和 Noto Color Emoji，可离线渲染中文和彩色表情。表情字体使用 Google 发布的 [Noto Color Emoji 2.051（COLRv1）](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf)，附带 [字体许可证](./resources/fonts/LICENSE-NotoColorEmoji.txt)。
+
 文档显式指定 > 项目字体目录 > 系统字体库
 * 文档显式指定：通过 #set text(font: "font-family-name") 直接指定，优先级最高
 * 项目字体目录：即本插件的根目录下的 ./resources/fonts <br>
